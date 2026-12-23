@@ -97,7 +97,7 @@ func (p *Provider) GetAllRecords(ctx context.Context, zone string) ([]libdns.Rec
 	}
 	soap, err := gosoap.SoapClient(ApiBase, httpClient)
 	if err != nil {
-		fmt.Println("Error creating SOAP client:", err)
+		return nil, fmt.Errorf("error creating SOAP client: %w", err)
 	}
 
 	// Prepare parameters like PHP script
@@ -116,7 +116,7 @@ func (p *Provider) GetAllRecords(ctx context.Context, zone string) ([]libdns.Rec
 	// JSON encode the entire request like PHP
 	jsonData, err := json.Marshal(requestData)
 	if err != nil {
-		log.Fatalf("Error encoding JSON: %v", err)
+		return nil, fmt.Errorf("error encoding JSON: %w", err)
 	}
 
 	kasCallMu.Lock()
@@ -128,14 +128,20 @@ func (p *Provider) GetAllRecords(ctx context.Context, zone string) ([]libdns.Rec
 		"Params": string(jsonData),
 	})
 	if err != nil {
-		log.Fatalf("Error calling SOAP method: %v", err)
+		return nil, fmt.Errorf("error calling SOAP method: %w", err)
 	}
 	if res == nil {
-		log.Fatal("Response is nil")
+		return nil, fmt.Errorf("response is nil")
 	}
 	mv, err := mxj.NewMapXml([]byte(res.Body))
 	if err != nil {
-		log.Fatalf("Error converting XML to map: %v", err)
+		return nil, fmt.Errorf("error converting XML to map: %w; raw response: %s", err, res.Body)
+	}
+
+	// Check for a SOAP Fault (auth errors, flood protection, unknown zone, ...)
+	// anywhere in the response, regardless of namespace prefix.
+	if faultStr, ok := findFaultString(mv); ok {
+		return nil, fmt.Errorf("KAS API error: %s", faultStr)
 	}
 
 	records := []interface{}{}
@@ -414,7 +420,9 @@ func (p *Provider) getRecordByName(ctx context.Context, zone string, record libd
 	}
 
 	if !recursive {
-		p.GetAllRecords(ctx, zone)
+		if _, err := p.GetAllRecords(ctx, zone); err != nil {
+			return allinklRecord{}, fmt.Errorf("refreshing records for zone %s: %w", zone, err)
+		}
 		return p.getRecordByName(ctx, zone, record, true)
 	}
 
@@ -437,7 +445,9 @@ func (p *Provider) getRecordByNameTypeValue(ctx context.Context, zone string, re
 	}
 
 	if !recursive {
-		p.GetAllRecords(ctx, zone)
+		if _, err := p.GetAllRecords(ctx, zone); err != nil {
+			return allinklRecord{}, fmt.Errorf("refreshing records for zone %s: %w", zone, err)
+		}
 		return p.getRecordByNameTypeValue(ctx, zone, record, true)
 	}
 
@@ -448,7 +458,7 @@ func (p *Provider) getRecordByNameTypeValue(ctx context.Context, zone string, re
 func (p *Provider) SetRecord(ctx context.Context, zone string, record libdns.Record) ([]libdns.Record, error) {
 	searchedRecord, err := p.getRecordByName(ctx, zone, record, false)
 	if err != nil {
-		return nil, fmt.Errorf("record not found: %s", record.RR().Name)
+		return nil, fmt.Errorf("looking up record %s: %w", record.RR().Name, err)
 	}
 
 	httpClient := &http.Client{
@@ -570,8 +580,7 @@ func (p *Provider) DeleteRecord(ctx context.Context, zone string, record libdns.
 	// correct one is deleted instead of an arbitrary match.
 	searchedRecord, err := p.getRecordByNameTypeValue(ctx, zone, record, false)
 	if err != nil {
-		rr := record.RR()
-		return nil, fmt.Errorf("record not found: name=%s type=%s data=%s", rr.Name, rr.Type, rr.Data)
+		return nil, fmt.Errorf("looking up record to delete: %w", err)
 	}
 
 	httpClient := &http.Client{
